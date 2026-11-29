@@ -197,14 +197,22 @@ describe("DocWorkerMap", function() {
 
             const assignDocuments = async () => {
               assignmentCountByWorkerId.clear();
-              for (let i = 1; i <= docCount; i++) {
-                const docId = `doc${i}`;
-                const { docWorker } = await workerMap.assignDocWorker(docId);
-                const count = assignmentCountByWorkerId.get(docWorker.id) ?? 0;
-                assignmentCountByWorkerId.set(docWorker.id, count + 1);
-                // We call this function multiple times, so we need to release
-                // the assignment to prevent it from affecting future calls.
-                await workerMap.releaseAssignment(docWorker.id, docId);
+              // Workers are picked by a random draw. Make the draws evenly spaced instead, so
+              // each worker's share is exact and the checks below can't fail by chance.
+              let draw = 0;
+              const random = sinon.stub(Math, "random").callsFake(() => (draw++ + 0.5) / docCount);
+              try {
+                for (let i = 1; i <= docCount; i++) {
+                  const docId = `doc${i}`;
+                  const { docWorker } = await workerMap.assignDocWorker(docId);
+                  const count = assignmentCountByWorkerId.get(docWorker.id) ?? 0;
+                  assignmentCountByWorkerId.set(docWorker.id, count + 1);
+                  // We call this function multiple times, so we need to release
+                  // the assignment to prevent it from affecting future calls.
+                  await workerMap.releaseAssignment(docWorker.id, docId);
+                }
+              } finally {
+                random.restore();
               }
             };
 
@@ -807,6 +815,17 @@ describe("DocWorkerMap", function() {
       assert.equal(registered[0].info.internalUrl, workerA.internalUrl);
       assert.isTrue(registered[0].available);
       assert.equal(registered[0].assignmentCount, 1);
+    });
+
+    it("removes a worker only as the incarnation it was last registered as", async function() {
+      assert.isNull(await workers.removeWorker(workerA.id, "first"), "removed a missing worker");
+      await workers.addWorker({ ...workerA, incarnation: "first" });
+      await workers.addWorker({ ...workerA, incarnation: "second" });
+      await workers.setWorkerAvailability(workerA.id, true);
+      await workers.assignDocWorker("incarnationTestDoc");
+      assert.isNull(await workers.removeWorker(workerA.id, "first"));
+      assert.equal(await workers.removeWorker(workerA.id, "second"), 1);
+      assert.deepEqual(await workers.getRegisteredWorkers(), []);
     });
 
     it("reports a worker that is registered but not taking documents", async function() {

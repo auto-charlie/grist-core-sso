@@ -1,4 +1,4 @@
-import { ApplyUAResult, ForkResult, FormulaTimingInfo,
+import { ApplyProposalResponse, ApplyUAResult, ForkResult, FormulaTimingInfo,
   PermissionDataWithExtraUsers, QueryFilters, TimingStatus } from "app/common/ActiveDocAPI";
 import { AssistanceRequest, AssistanceResponse } from "app/common/Assistance";
 import { BaseAPI, IOptions, UploadProgressCallbacks } from "app/common/BaseAPI";
@@ -11,7 +11,7 @@ import { DocStateComparison, DocStates } from "app/common/DocState";
 import { ApiCallsUsage, OrgUsageSummary } from "app/common/DocUsage";
 import { Features, Product } from "app/common/Features";
 import { isClient } from "app/common/gristUrls";
-import { encodeQueryParams } from "app/common/gutil";
+import { defaultLocale, encodeQueryParams } from "app/common/gutil";
 import { FullUser, UserProfile } from "app/common/LoginSessionAPI";
 import { OrgPrefs, UserOrgPrefs, UserPrefs } from "app/common/Prefs";
 import * as roles from "app/common/roles";
@@ -385,6 +385,17 @@ export function getUserRoleText(user: UserAccessData) {
   return roleNames[user.access!] || user.access || "no access";
 }
 
+// Ignores case and accents, so that names differing only by those are ordered by email.
+const usersCollator = new Intl.Collator(defaultLocale, { sensitivity: "base" });
+
+/**
+ * Compares users for display in lists: by name, or by email for users without a name (as that's
+ * what gets shown instead), then by email to break ties.
+ */
+export function compareUsersForDisplay(a: { name: string, email: string }, b: { name: string, email: string }) {
+  return usersCollator.compare(a.name || a.email, b.name || b.email) || usersCollator.compare(a.email, b.email);
+}
+
 export interface ExtendedUser extends FullUser {
   helpScoutSignature?: string;
   isInstallAdmin?: boolean;     // Set if user is allowed to manage this installation.
@@ -592,7 +603,7 @@ export const DocAttachmentsLocation = StringUnion(
 );
 export type DocAttachmentsLocation = typeof DocAttachmentsLocation.type;
 
-export const ExpandTableOption = StringUnion("column");
+export const ExpandTableOption = StringUnion("column", "rowCount");
 export type ExpandTableOption = typeof ExpandTableOption.type;
 
 interface GetTablesParams {
@@ -643,6 +654,9 @@ export interface TriggerMonitorResponse {
   pending: TriggerPendingRecord[];
 }
 
+// How the last run of a sync ended. "stopped": the source refused it, or is gone.
+export type SyncRunStatus = "idle" | "success" | "stopped";
+
 export interface DocAPI {
   readonly options: IOptions;
   getBaseUrl(): string;
@@ -670,6 +684,7 @@ export interface DocAPI {
   getStates(): Promise<DocStates>;
   forceReload(): Promise<void>;
   recover(recoveryMode: boolean): Promise<void>;
+  runSync(syncId: string): Promise<void>;
   copyDoc(workspaceId: number | undefined, options?: CopyDocOptions): Promise<string>;
   // Compare two documents, optionally including details of the changes.
   compareDoc(
@@ -775,7 +790,7 @@ export interface DocAPI {
   getProposals(options?: {
     outgoing?: boolean
   }): Promise<{ proposals: Proposal[] }>;
-  applyProposal(proposalId: number): Promise<Proposal>;
+  applyProposal(proposalId: number): Promise<ApplyProposalResponse>;
 
   applyUserActions(actions: UserAction[]): Promise<ApplyUAResult>;
 }
@@ -1418,6 +1433,12 @@ export class DocAPIImpl extends BaseAPI implements DocAPI {
     });
   }
 
+  public async runSync(syncId: string): Promise<void> {
+    await this.request(`${this._url}/sync/${encodeURIComponent(syncId)}/run`, {
+      method: "POST",
+    });
+  }
+
   public async compareDoc(
     remoteDocId: string,
     options: {
@@ -1616,7 +1637,7 @@ export class DocAPIImpl extends BaseAPI implements DocAPI {
     });
   }
 
-  public async applyProposal(proposalId: number) {
+  public async applyProposal(proposalId: number): Promise<ApplyProposalResponse> {
     return this.requestJson(`${this._url}/proposals/${proposalId}/apply`, {
       method: "POST",
     });

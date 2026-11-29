@@ -156,7 +156,7 @@
         "By generating an API key, you will be able to make API calls for your own account.": "En générant une clé API, vous pourrez faire des appels API pour votre propre compte.",
         "Click to show": "Cliquer pour afficher",
         "Create": "Créer",
-        "This API key can be used to access your account via the API. Don’t share your API key with anyone.": "Cette clé API peut être utilisée pour accéder à votre compte via l'API. Ne partagez pas votre clé API avec qui que ce soit.",
+        "This API key can be used to access your account via the API. Don’t share your API key with anyone.": "ATTENTION : Cette clé API peut être utilisée pour accéder à votre compte et à l'ensemble de vos documents via l'API. Soyez extrêmement prudents et NE PARTAGEZ PAS votre clé API à qui que ce soit. Ne la publiez pas non plus sur un dépôt de code public : cela reviendrait à donner accès à l'ensemble de vos documents.",
         "Remove": "Supprimer",
         "Remove API Key": "Supprimer la clé d'API"
     },
@@ -166,7 +166,11 @@
         "Memory Error": "Erreur mémoire",
         "Translators: please translate this only when your language is ready to be offered to users": "Traducteurs : merci de ne traduire ceci que lorsque votre langue sera prête à être proposée aux utilisateurs",
         "Disabled screen reader improvements": "Désactivé : améliorations pour lecteurs d'écran",
-        "Enabled screen reader improvements": "Activé : améliorations pour lecteurs d'écran"
+        "Enabled screen reader improvements": "Activé : améliorations pour lecteurs d'écran",
+        "Exit without saving": "Quitter sans enregistrer",
+        "Stay on the page": "Rester sur la page",
+        "Unsaved changes": "Modifications en cours",
+        "You have unsaved changes. If you leave now, your changes will be lost.": "Vous avez des modifications en cours. Si vous quittez maintenant, vos modifications seront perdues."
     },
     "AppHeader": {
         "Home page": "Page d’accueil",
@@ -283,7 +287,10 @@
         "Pin filter": "Épingler le filtre",
         "Sort alphabetically (current: sorted by number of occurrences)": "Trier par ordre alphabétique (actuellement : trié par nombre d'occurrences)",
         "Sort by number of occurrences (current: sorted alphabetically)": "Trier par nombre d'occurrences (actuellement : trié par ordre alphabétique)",
-        "Unpin filter": "Désépingler le filtre"
+        "Unpin filter": "Désépingler le filtre",
+        "All filters": "Tous les filtres",
+        "Cancel": "Annuler",
+        "Close": "Fermer"
     },
     "CustomSectionConfig": {
         "Add": "Ajouter",
@@ -846,7 +853,8 @@
     "PermissionsWidget": {
         "Allow all": "Tout autoriser",
         "Deny all": "Tout refuser",
-        "Read only": "Lecture seule"
+        "Read only": "Lecture seule",
+        "Checked": "Coché"
     },
     "PluginScreen": {
         "Import failed: ": "Échec de l'importation : "
@@ -1114,7 +1122,12 @@
         "Show {{label}}": "Montrer {{label}}",
         "Hidden {{label}}": "{{label}} caché",
         "Hide {{label}} (batch mode)": "Masquer {{label}} (mode groupé)",
-        "Show {{label}} (batch mode)": "Montrer {{label}} (mode groupé)"
+        "Show {{label}} (batch mode)": "Montrer {{label}} (mode groupé)",
+        "Clear hidden columns filter": "Réinitialiser le filtre des colonnes cachées",
+        "Clear visible columns filter": "Réinitialiser le filtre des colonnes visibles",
+        "Filter": "Filtrer",
+        "Filter hidden columns": "Filtrer les colonnes cachées",
+        "Filter visible columns": "Filtrer les colonnes visibles"
     },
     "WidgetTitle": {
         "Override widget title": "Renommer la vue",
@@ -1374,7 +1387,9 @@
         "Rule must return True or False": "La règle doit retourner Vrai ou Faux",
         "Conditional Style": "Style conditionnel",
         "IF...": "SI...",
-        "Row Style": "Style de ligne"
+        "Row Style": "Style de ligne",
+        "{{tableId}} - Conditional Style": "{{tableId}} - Style conditionnel",
+        "{{tableId}}.{{actualColId}} - Conditional Style": "{{tableId}}.{{actualColId}} - Style conditionnel"
     },
     "CurrencyPicker": {
         "Invalid currency": "Devise invalide"
@@ -2614,7 +2629,8 @@
         "Your suggestions": "Vos suggestions",
         "experiment": "expérimentation",
         "original document": "document original",
-        "Undo dismissal": "Annuler le rejet"
+        "Undo dismissal": "Annuler le rejet",
+        "Could not apply this suggestion: {{detail}}": "Impossible d'appliquer cette suggestion : {{detail}}"
     },
     "commandList": {
         "Show accessibility options": "Montrer les options d'accessibilité",

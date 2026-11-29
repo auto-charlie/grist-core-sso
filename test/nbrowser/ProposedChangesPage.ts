@@ -82,7 +82,9 @@ describe("ProposedChangesPage", function() {
     // Check that expanding context works (at least, that it does something).
     await expand("TABLE1");
     await driver.findWait(".test-actionlog-tabular-diffs .field_clip", 2000);
-    assert.deepEqual(await getColumns("TABLE1"), ["id", "A", "B", "C", "D", "E"]);
+    await gu.waitToPass(async () => {
+      assert.deepEqual(await getColumns("TABLE1"), ["id", "A", "B", "C", "D", "E"]);
+    });
     assert.deepEqual(await getRowValues("TABLE1", 0), ["1", "test1test2", "", "", "", "TEST1TEST2"]);
     assert.deepEqual(await getChangeType("TABLE1", 0), "→");
 
@@ -797,6 +799,113 @@ describe("ProposedChangesPage", function() {
     // Fish should now reference Ocean, Desert, and Tundra
     assert.deepEqual((await api.getDocAPI(doc.id).getRows("Life")).Habitats,
       [["L" as GristObjCode, 1, 3, 4], ["L" as GristObjCode, 2]]); // [Ocean, Desert, Tundra], [Forest]
+
+    await returnToTrunk(url);
+  });
+
+  // In the tests above, the trunk doesn't change before the suggestion is
+  // accepted. So new rows get the same ids on both documents, and a
+  // reference would come out right even if Grist never adjusted it. Here
+  // the trunk adds a row of its own first, so the ids differ. That's why
+  // this test checks references by name rather than by id.
+  it("creates a new Reference when the trunk has moved on", async function() {
+    const { api, doc } = await makeLifeDoc();
+    const url = await driver.getCurrentUrl();
+
+    await api.applyUserActions(doc.id, [
+      ["AddTable", "Habitat", [{ id: "Name", type: "Text" }]],
+      ["AddRecord", "Habitat", 1, { Name: "Ocean" }],
+      ["AddRecord", "Habitat", 2, { Name: "Forest" }],
+    ]);
+    await api.applyUserActions(doc.id, [
+      ["AddVisibleColumn", "Life", "Habitat", { type: "Ref:Habitat" }],
+      ["UpdateRecord", "Life", 1, { Habitat: 1 }], // Fish -> Ocean
+      ["UpdateRecord", "Life", 2, { Habitat: 2 }], // Primate -> Forest
+    ]);
+    await setReferenceDisplayColumn(api, doc.id, "Life", "Habitat", "Name");
+
+    await workOnCopy(url);
+    await gu.openPage("Habitat");
+    await gu.openPage("Life");
+
+    // Point Fish at a brand new habitat, which takes fork row id 3.
+    await gu.getCell("Habitat", 1).click();
+    await gu.waitAppFocus();
+    await driver.sendKeys("Mountain");
+    await driver.find(".test-ref-editor-new-item").click();
+    await gu.waitForServer();
+
+    await proposeChange();
+    await driver.findContentWait("span", /original document/, 2000).click();
+    await driver.findWait(".test-proposals-header", 2000);
+
+    // The trunk takes row id 3 for its own habitat before accepting, so
+    // Mountain has to land somewhere else.
+    await api.applyUserActions(doc.id, [
+      ["AddRecord", "Habitat", null, { Name: "Desert" }],
+    ]);
+    await driver.findWait(".test-actionlog-tabular-diffs .field_clip", 2000);
+
+    await driver.find(".test-proposals-patch")
+      .find(".test-proposals-apply").click();
+    await gu.waitForServer();
+    assert.match(
+      await driver.findContent(".test-proposals-header", /#1/).getText(),
+      /Accepted/,
+    );
+
+    const habitats = await api.getDocAPI(doc.id).getRows("Habitat");
+    assert.includeMembers(habitats.Name, ["Desert", "Mountain"]);
+    const nameOf = new Map(habitats.id.map((id, i) => [id, habitats.Name[i]]));
+    const life = await api.getDocAPI(doc.id).getRows("Life");
+    assert.deepEqual(life.Habitat.map(id => nameOf.get(Number(id))),
+      ["Mountain", "Forest"]);
+
+    await returnToTrunk(url);
+  });
+
+  it("leaves the trunk alone when a proposal no longer applies", async function() {
+    const { api, doc } = await makeLifeDoc();
+    const url = await driver.getCurrentUrl();
+
+    await workOnCopy(url);
+    // Add a row and edit another. Only the edit will fail. We check that
+    // the new row doesn't land either, since a suggestion applies in full
+    // or not at all.
+    await gu.sendActions([
+      ["AddRecord", "Life", null, { B: "Newt" }],
+      ["UpdateRecord", "Life", 1, { B: "Bird" }],
+    ]);
+
+    await proposeChange();
+    await driver.findContentWait("span", /original document/, 2000).click();
+    await driver.findWait(".test-proposals-header", 2000);
+
+    // Delete the row the proposal edits, so the proposal no longer applies.
+    await api.applyUserActions(doc.id, [["RemoveRecord", "Life", 1]]);
+    await driver.findWait(".test-actionlog-tabular-diffs .field_clip", 2000);
+
+    await driver.find(".test-proposals-patch")
+      .find(".test-proposals-apply").click();
+    await gu.waitForServer();
+
+    // The user is told why, and the proposal stays open with Accept still
+    // there to try again.
+    assert.match(
+      await driver.findContentWait(".test-notifier-toast-message",
+        /Could not apply this suggestion/, 2000).getText(),
+      /changes row 1 of Life, which was removed/,
+    );
+    await gu.wipeToasts();
+    assert.notMatch(
+      await driver.findContent(".test-proposals-header", /#1/).getText(),
+      /Accepted/,
+    );
+    assert.lengthOf(await driver.find(".test-proposals-patch")
+      .findAll(".test-proposals-apply"), 1);
+
+    // The trunk is exactly as the deletion left it. Newt did not land.
+    assert.deepEqual((await api.getDocAPI(doc.id).getRows("Life")).B, ["Primate"]);
 
     await returnToTrunk(url);
   });
@@ -1835,6 +1944,55 @@ describe("ProposedChangesPage", function() {
     await returnToTrunk(url);
   });
 
+  it("gives a custom widget the rows of the suggestion, without diffs", async function() {
+    await makeLifeDoc();
+    const url = await driver.getCurrentUrl();
+
+    await gu.addNewSection(/Create your own/, /Life/);
+    await gu.sendActions([
+      ["UpdateRecord", "_grist_Views_section", await gu.getSectionId(), {
+        options: JSON.stringify({
+          html: `<script src="grist-plugin-api.js"></script>
+<pre id="records">[]</pre>
+<pre id="record">{}</pre>
+<pre id="recordIds">[]</pre>
+<script>
+  const ids = [];
+  grist.ready({ requiredAccess: "read table" });
+  grist.onRecords(r => { records.textContent = JSON.stringify(r); });
+  grist.onRecord(r => {
+    record.textContent = JSON.stringify(r);
+    if (ids[ids.length - 1] !== r.id) { ids.push(r.id); }
+    recordIds.textContent = JSON.stringify(ids);
+  });
+</script>`,
+          customView: JSON.stringify({ access: "read table" }),
+        }),
+      }],
+    ]);
+    await gu.selectBy("LIFE");
+
+    await workOnCopy(url);
+    await assertWidgetOutput("records", [{ id: 1, A: 10, B: "Fish" }, { id: 2, A: 20, B: "Primate" }]);
+    await assertWidgetOutput("record", { id: 1, A: 10, B: "Fish" });
+
+    await gu.sendActions([
+      ["UpdateRecord", "Life", 1, { B: "Bird" }],
+      ["AddRecord", "Life", null, { A: 30, B: "Newt" }],
+      ["RemoveRecord", "Life", 2],
+    ]);
+    await assertWidgetOutput("records", [{ id: 1, A: 10, B: "Bird" }, { id: 3, A: 30, B: "Newt" }]);
+    await assertWidgetOutput("record", { id: 1, A: 10, B: "Bird" });
+
+    // The removed row is shown in the grid, but the widget is not told about it.
+    await gu.getCell({ section: "LIFE", rowNum: 2, col: "B" }).click();
+    await gu.getCell({ section: "LIFE", rowNum: 3, col: "B" }).click();
+    await assertWidgetOutput("record", { id: 3, A: 30, B: "Newt" });
+    await assertWidgetOutput("recordIds", [1, 3]);
+
+    await returnToTrunk(url);
+  });
+
   async function makeLifeDoc() {
     // Load a test document.
     const session = await gu.session().teamSite.login();
@@ -1878,6 +2036,17 @@ describe("ProposedChangesPage", function() {
     await driver.get(url);
     if (await gu.isAlertShown()) { await gu.acceptAlert(); }
     await gu.waitForDocToLoad();
+  }
+
+  // What the Widget Creator widget on the Life page got from onRecords or onRecord.
+  // "recordIds" lists the ids onRecord got, in order, without repeats.
+  async function assertWidgetOutput(elementId: "records" | "record" | "recordIds", expected: object) {
+    const iframe = await gu.getSection("LIFE Custom").findWait("iframe", 2000);
+    await gu.doInIframe(iframe, async () => {
+      await gu.waitToPass(async () => {
+        assert.deepEqual(JSON.parse(await driver.findWait(`#${elementId}`, 3000).getText()), expected);
+      }, 3000);
+    });
   }
 
   // Propose a change.

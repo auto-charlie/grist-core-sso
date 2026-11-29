@@ -34,14 +34,18 @@ import {
   PatchLog,
   PermissionDataWithExtraUsers,
   QueryResult,
-  ServerQuery,
+  ServerQuery, SyncRecord,
   TableFetchResult,
   TransformRule,
   VisibleUserProfile,
 } from "app/common/ActiveDocAPI";
 import { ApiError } from "app/common/ApiError";
 import {
-  AssistanceContextV1, AssistanceRequest, AssistanceResponse, isAssistanceRequestV2,
+  AssistanceContextV1,
+  AssistanceRequest,
+  AssistanceResponse,
+  AssistanceTraceEvent,
+  isAssistanceRequestV2,
 } from "app/common/Assistance";
 import { mapGetOrSet, MapWithTTL } from "app/common/AsyncCreate";
 import { AttachmentColumns, gatherAttachmentIds, getAttachmentColumns } from "app/common/AttachmentColumns";
@@ -87,6 +91,7 @@ import { commonUrls, parseUrlId } from "app/common/gristUrls";
 import { byteString, countIf, retryOnce, safeJsonParse, timeoutReached } from "app/common/gutil";
 import { InactivityTimer } from "app/common/InactivityTimer";
 import { Interval } from "app/common/Interval";
+import { KeyedOps } from "app/common/KeyedOps";
 import { APPROACHING_LIMIT_RATIO, getUsageRatio, LimitExceededError } from "app/common/Limits";
 import { normalizedDateTimeString } from "app/common/normalizedDateTimeString";
 import {
@@ -97,6 +102,7 @@ import {
 import * as roles from "app/common/roles";
 import { schema, SCHEMA_VERSION } from "app/common/schema";
 import { MetaRowRecord, SingleCell } from "app/common/TableData";
+import { parseTableOptions } from "app/common/TableOptions";
 import { LimitStatus, TelemetryEvent, TelemetryMetadataByLevel } from "app/common/Telemetry";
 import { FetchUrlOptions, UploadResult } from "app/common/uploads";
 import {
@@ -108,12 +114,14 @@ import {
   Document as APIDocument,
   ExpandTableOption,
   NEW_DOCUMENT_CODE,
+  UserAPIImpl,
 } from "app/common/UserAPI";
 import { convertFromColumn } from "app/common/ValueConverter";
 import { guessColInfo } from "app/common/ValueGuesser";
 import { parseUserAction } from "app/common/ValueParser";
 import { Document } from "app/gen-server/entity/Document";
 import { Share } from "app/gen-server/entity/Share";
+import { Sync } from "app/gen-server/entity/Sync";
 import { Scope } from "app/gen-server/lib/homedb/HomeDBManager";
 import { ColumnMetadata, TableMetadata } from "app/plugin/DocApiTypes";
 import { ParseFileResult, ParseOptions } from "app/plugin/FileParserAPI";
@@ -128,6 +136,7 @@ import {
   create_tar_archive,
   create_zip_archive, unpackTarArchive,
 } from "app/server/lib/Archive";
+import { AssistanceTracker } from "app/server/lib/AssistanceTracker";
 import { getAndRemoveAssistantStatePermit } from "app/server/lib/AssistantStatePermit";
 import { AttachmentFileManager, MismatchedFileHashError } from "app/server/lib/AttachmentFileManager";
 import { IAttachmentStoreProvider } from "app/server/lib/AttachmentStoreProvider";
@@ -252,6 +261,17 @@ export const Deps = {
   SHUTDOWN_ITEM_TIMEOUT_MS,
   KEEP_DOC_OPEN_TIMEOUT_MS,
   MAX_INTERNAL_ATTACHMENTS_BYTES,
+
+  // The delay between a change happening and syncs being triggered, after initial load or THROTTLE_MS has passed.
+  SYNC_TRIGGER_FIRST_DELAY_MS: appSettings.section("sync").flag("triggerFirstDelayMs")
+    .requireInt({ envVar: "GRIST_SYNC_TRIGGER_FIRST_DELAY_MS", defaultValue: 5_000 }),
+  // Delay between sync requests sent to downstream documents. Lower values increase responsiveness and workload.
+  SYNC_TRIGGER_THROTTLE_MS: appSettings.section("sync").flag("triggerThrottleMs")
+    .requireInt({ envVar: "GRIST_SYNC_TRIGGER_THROTTLE_MS", defaultValue: 30_000 }),
+  // Maximum time to wait for a downstream document to accept a sync trigger. Kept under
+  // SHUTDOWN_ITEM_TIMEOUT_MS so a trigger flushed at shutdown cannot outlast its budget.
+  SYNC_TRIGGER_TIMEOUT_MS: appSettings.section("sync").flag("triggerTimeoutMs")
+    .requireInt({ envVar: "GRIST_SYNC_TRIGGER_TIMEOUT_MS", defaultValue: 3_000 }),
 };
 
 interface ActiveDocOptions {
@@ -284,10 +304,7 @@ export class ActiveDoc extends EventEmitter {
   public static keepDocOpen(target: ActiveDoc, propertyKey: string, descriptor: PropertyDescriptor) {
     const origFunc = descriptor.value;
     descriptor.value = function(this: ActiveDoc) {
-      const result = origFunc.apply(this, arguments);
-      this._inactivityTimer.disableUntilFinish(timeoutReached(Deps.KEEP_DOC_OPEN_TIMEOUT_MS, result))
-        .catch(() => {});
-      return result;
+      return this.keepDocOpenWhileRunning(() => origFunc.apply(this, arguments));
     };
   }
 
@@ -340,6 +357,7 @@ export class ActiveDoc extends EventEmitter {
   private _fullyLoaded: boolean = false;
   private _memoryUsedMB: number = 0;
   private _fetchCache = new MapWithTTL<string, Promise<TableDataAction>>(DEFAULT_CACHE_TTL);
+  private _assistanceTracker = new AssistanceTracker();
   private _docUsage: DocumentUsage | null = null;
   private _mcpToolCalls = 0;
   private _mcpUsers = new Set<number>();
@@ -365,6 +383,9 @@ export class ActiveDoc extends EventEmitter {
     return this._onInactive();
   }, Deps.ACTIVEDOC_TIMEOUT * 1000);
 
+  // Debounces sync calls: they run after an initial delay, and no more than the throttle rate.
+  // Prevents frequent changes triggering near-continuous syncing on downstream docs.
+  private _syncOps: KeyedOps;
   private _recoveryMode: boolean = false;
   private _shuttingDown: boolean = false;
   private _afterShutdownCallback?: () => Promise<void>;
@@ -526,6 +547,21 @@ export class ActiveDoc extends EventEmitter {
       .on(AttachmentFileManager.events.TRANSFER_STARTED, notifier)
       .on(AttachmentFileManager.events.TRANSFER_COMPLETED, notifier);
 
+    this._syncOps = new KeyedOps(
+      async () => {
+        try {
+          await this._triggerSyncsFromSource();
+        } catch (err) {
+          this._log.warn(makeExceptionalDocSession("system"), "failed to trigger syncs from source", err);
+        }
+      }, {
+        // Ensures future changes don't keep delaying the initial request.
+        scheduleFromFirstAdd: true,
+        delayBeforeOperationMs: Deps.SYNC_TRIGGER_FIRST_DELAY_MS,
+        minDelayBetweenOperationsMs: Deps.SYNC_TRIGGER_THROTTLE_MS,
+      },
+    );
+
     // Our DataEngine is a separate sandboxed process (one sandbox per open document,
     // corresponding to many processes for gvisor).
     // The data engine runs user-defined python code including formula calculations.
@@ -584,6 +620,14 @@ export class ActiveDoc extends EventEmitter {
       productFeatures: this._features,
       gracePeriodStart: this._gracePeriodStart,
     });
+  }
+
+  public keepDocOpenWhileRunning<R>(task: () => Promise<R>): Promise<R> {
+    const result = task();
+    this._inactivityTimer.disableUntilFinish(timeoutReached(Deps.KEEP_DOC_OPEN_TIMEOUT_MS, result))
+      .catch(() => {});
+
+    return result;
   }
 
   public getDocUsageSummary(): DocUsageSummary {
@@ -720,31 +764,36 @@ export class ActiveDoc extends EventEmitter {
       userId,
       org: docSession.org,
     };
-    await dbManager.increaseUsage(scope, "assistant", { delta: 1, dryRun: true });
+    const getResponse = async (delta: number): Promise<AssistanceResponse> => {
+      await dbManager.increaseUsage(scope, "assistant", { delta, dryRun: true });
 
-    const assistant = this._server.getAssistant();
-    if (!assistant) {
-      throw new Error("Please set ASSISTANT_CHAT_COMPLETION_ENDPOINT OPENAI_API_KEY");
-    }
+      const assistant = this._server.getAssistant();
+      if (!assistant) {
+        throw new Error("Please set ASSISTANT_CHAT_COMPLETION_ENDPOINT OPENAI_API_KEY");
+      }
 
-    let result: AssistanceResponse;
-    if (isAssistantV2(assistant) && isAssistanceRequestV2(params)) {
-      result = await assistant.getAssistance(docSession, this, params);
-    } else if (!isAssistantV2(assistant) && !isAssistanceRequestV2(params)) {
-      // Same code, different types.
-      result = await assistant.getAssistance(docSession, this, params);
-    } else {
-      throw new ApiError("Wrong type of assistance request", 400);
-    }
-    const limit = await dbManager.increaseUsage(scope, "assistant", { delta: 1 });
-    if (limit) { this._logAssistantLimit(docSession, limit); }
-    return {
-      ...result,
-      limit: !limit ? undefined : {
-        usage: limit.usage,
-        limit: limit.limit,
-      },
+      let result: AssistanceResponse;
+      if (isAssistantV2(assistant) && isAssistanceRequestV2(params)) {
+        result = await assistant.getAssistance(docSession, this, params);
+      } else if (!isAssistantV2(assistant) && !isAssistanceRequestV2(params)) {
+        // Same code, different types.
+        result = await assistant.getAssistance(docSession, this, params);
+      } else {
+        throw new ApiError("Wrong type of assistance request", 400);
+      }
+      const limit = await dbManager.increaseUsage(scope, "assistant", { delta });
+      if (limit && delta > 0) { this._logAssistantLimit(docSession, limit); }
+      return {
+        ...result,
+        limit: !limit ? undefined : {
+          usage: limit.usage,
+          limit: limit.limit,
+        },
+      };
     };
+    return isAssistanceRequestV2(params) ?
+      await this._assistanceTracker.track(userId, params, continuesTurn => getResponse(continuesTurn ? 0 : 1)) :
+      await getResponse(1);
   }
 
   /**
@@ -1010,15 +1059,18 @@ export class ActiveDoc extends EventEmitter {
    * we treat added records as an updated record in `hiddenTableId` where all the column
    * values changed from blank to the original column values from `hiddenTableId`.
    */
-  public generateImportDiff(_docSession: DocSession, hiddenTableId: string, transformRule: TransformRule,
+  public generateImportDiff(docSession: DocSession, hiddenTableId: string, transformRule: TransformRule,
     mergeOptions: MergeOptions): Promise<DocStateComparison> {
-    return this._activeDocImport.generateImportDiff(hiddenTableId, transformRule, mergeOptions);
+    return this._activeDocImport.generateImportDiff(docSession, hiddenTableId, transformRule, mergeOptions);
   }
 
   /**
-   * Apply a proposal to the document. The proposal is applied as a set of linked action groups
-   * for ease of undo, meaning each action group has a linkId refering to the previous one, and
-   * a otherId set to the first (or root) action group.
+   * Apply a proposal to the document. The proposal lands as a single action bundle, so it
+   * either applies in full or leaves the document untouched, and undoing it is one step.
+   *
+   * Note that the engine write and the proposal's status change are two separate writes with
+   * no transaction spanning them: a crash in between leaves the document patched and the
+   * proposal still open, and accepting it again would duplicate any rows it added.
    */
   public async applyProposal(docSession: OptDocSession, proposalId: number, options?: {
     dismiss?: boolean,
@@ -1043,24 +1095,27 @@ export class ActiveDoc extends EventEmitter {
     // recompute the changes since the branch point and now.
     const states = await this.getRecentStates(docSession);
     const hash = proposal.comparison.comparison?.parent?.h;
-
-    if (hash) {
-      const changes = await getChanges(docSession, this, {
-        states,
-        rightHash: states[0].h,
-        leftHash: hash,
-      });
-      const rightChanges = changes.details?.rightChanges;
-      if (rightChanges) {
-        rebaseSummary(rightChanges, origDetails.leftChanges);
-      }
+    if (!hash) {
+      // Details are only computed when there is a branch point.
+      throw new ApiError("Proposal branch point not found", 500);
     }
+    // Throws if the branch point has dropped out of recent history.
+    // Uncapped, like the proposal's own changes, since Patch reads cells
+    // from these too.
+    const changes = await getChanges(docSession, this, {
+      states,
+      rightHash: states[0].h,
+      leftHash: hash,
+      maxRows: null,
+    });
+    const trunkChanges = changes.details!.rightChanges;
+    rebaseSummary(trunkChanges, origDetails.leftChanges);
 
     let result: PatchLog = { changes: [], applied: false };
     if (options?.dismiss === undefined) {
       const patch = new Patch(this, docSession);
       const { details } = removeMetadataChangesFromDetails(origDetails);
-      result = await patch.applyChanges(details);
+      result = await patch.applyChanges(details, trunkChanges);
       if (result.applied) {
         await this._getHomeDbManagerOrFail().updateProposalStatus(urlId, proposalId, {
           status: "applied",
@@ -1395,6 +1450,15 @@ export class ActiveDoc extends EventEmitter {
     return this._granularAccess.canReadEverything(docSession);
   }
 
+  // True if nothing in these tables would be censored for this user.
+  public async canReadEverythingInTables(docSession: OptDocSession, tableIds: string[]) {
+    const access = await Promise.all(
+      tableIds.map(tableId => this._granularAccess.getTableAccess(docSession, tableId)),
+    );
+
+    return access.every(value => value.perms.read === "allow");
+  }
+
   // Check if it is appropriate for the user to be treated as an owner of
   // the document for granular access purposes when in "prefork" mode
   // (meaning a document has been opened with the intent to fork it, but
@@ -1578,6 +1642,7 @@ export class ActiveDoc extends EventEmitter {
     const [, , tableRefs, tableData] = metaTables._grist_Tables;
 
     const includeColumns = expand.includes("column");
+    const rowCounts = expand.includes("rowCount") ? this.getDocUsageSummary().rowCount : undefined;
 
     // tableId is pulled out of fields and used as the root id
     const fieldNames = without(Object.keys(tableData), "tableId");
@@ -1597,6 +1662,16 @@ export class ActiveDoc extends EventEmitter {
       }
       tables.push(table);
     });
+    if (typeof rowCounts === "object") {
+      // A count covers the whole table, so it would leak rows hidden by access rules.
+      const readsEverything = await this._granularAccess.canReadEverything(docSession);
+      for (const table of tables) {
+        if (readsEverything ||
+          (await this._granularAccess.getTableAccess(docSession, table.id)).perms.read === "allow") {
+          table.rowCount = rowCounts[table.fields.tableRef] ?? 0;
+        }
+      }
+    }
     return tables;
   }
 
@@ -2388,6 +2463,23 @@ export class ActiveDoc extends EventEmitter {
     });
   }
 
+  /**
+   * Sends a step of an in-progress assistance request to the client that made the request. Does
+   * nothing if the request didn't come from a client (e.g. if it was made via the REST API).
+   */
+  public async sendAssistanceTraceNotification(docSession: OptDocSession, event: AssistanceTraceEvent) {
+    if (!(docSession instanceof DocSession)) { return; }
+
+    // Deltas could overflow a disconnected client's queue of missed messages.
+    if (event.type === "text-delta" && !docSession.client.isConnected()) { return; }
+
+    await docSession.client.sendMessageOrInterrupt({
+      type: "docChatter",
+      docFD: docSession.fd,
+      data: { assistant: event },
+    });
+  }
+
   public logAuditEvent<Action extends AuditEventAction>(
     requestOrSession: RequestOrSession,
     properties: AuditEventProperties<Action>,
@@ -2409,6 +2501,34 @@ export class ActiveDoc extends EventEmitter {
       this._getTelemetryMeta(docSession),
       metadata,
     ));
+  }
+
+  public getSyncs(): (SyncRecord & { id: number })[] {
+    const docData = this.docData;
+    if (!docData) {
+      throw new Error("Cannot read syncs: document is not loaded");
+    }
+    const syncsTable = docData.getMetaTable("_grist_Syncs");
+    // Defensive against this code running duration weird situations (earlier docs, migrations)
+    if (!syncsTable) {
+      this._log.warn(null, "Unable to fetch syncs from the document: table _grist_Syncs is not loaded");
+      return [];
+    }
+    return docData.getMetaTable("_grist_Syncs").getRecords().map(row => ({
+      id: row.id,
+      syncId: row.syncId,
+      // A user can edit these columns, so treat unparseable JSON as an empty object rather
+      // than letting it throw out of a read.
+      options: {
+        sourceTableIds: [],
+        ...safeJsonParse(row.options, {}),
+      },
+      status: {
+        lastSyncSourceHash: null,
+        lastSyncedAtMs: null,
+        ...safeJsonParse(row.status, {}),
+      },
+    }));
   }
 
   /**
@@ -2435,6 +2555,24 @@ export class ActiveDoc extends EventEmitter {
       await this._getHomeDbManagerOrFail().syncShares(this.docName, goodShares);
     }
     return goodShares;
+  }
+
+  /**
+   * Sends the document's sync statuses to the home database for updates and pruning.
+   * Does not throw on failure to update the home db: runs on a best-effort basis so
+   * a failure to update the home db doesn't break a whole sync run.
+   */
+  public async syncSyncs(docSession: OptDocSession) {
+    const syncs = this.getSyncs();
+    const dbManager = this.getHomeDbManager();
+    if (dbManager) {
+      try {
+        await dbManager.syncSyncs(this.docName, syncs);
+      } catch (e) {
+        this._log.warn(docSession, `syncSyncs failed: ${e}`);
+      }
+    }
+    return syncs;
   }
 
   public async getShare(_docSession: OptDocSession, linkId: string): Promise<Share | null> {
@@ -2500,6 +2638,16 @@ export class ActiveDoc extends EventEmitter {
 
   public async notifySubscribers(docSession: OptDocSession, accessControl: GranularAccessForBundle): Promise<void> {
     return this._server.getDocNotificationManager()?.notifySubscribers(docSession, this._docName, accessControl);
+  }
+
+  /**
+   * After a delay, triggers all downstream documents to sync.
+   * Subsequent calls when a sync is already scheduled are coalesced, making this only fire once.
+   */
+  public scheduleSyncsFromSource(): void {
+    // Avoid trying to trigger a sync from docs that don't support it, or on closed docs.
+    if (this.isFork || this._isSnapshot || this.muted) { return; }
+    this._syncOps.addOperation("sync");
   }
 
   public recordMcpToolCall(userId?: number) {
@@ -2636,6 +2784,73 @@ export class ActiveDoc extends EventEmitter {
     }
   }
 
+  /**
+   * Triggers a sync on every downstream document that uses this one as a sync source.
+   * Logs and suppresses failed requests, as the next change will trigger another.
+   */
+  private async _triggerSyncsFromSource(): Promise<void> {
+    if (this.docData && !this._hasSyncableTables(this.docData)) {
+      return;
+    }
+    const docSession = makeExceptionalDocSession("system");
+    // No manager is an installation without a home db, where no sync can be recorded at all.
+    const allSyncs = await this.getHomeDbManager()
+      ?.getSyncsBySourceDoc(this.docName);
+    // Remove syncs with no owner or no authorized tables - they're broken, and not worth waking the doc for.
+    const validSyncs = allSyncs?.filter(sync => sync.ownerId && sync.options?.authorizedTableIds?.length);
+    if (!validSyncs?.length) {
+      this._log.debug(docSession, "no syncs to trigger");
+      return;
+    }
+    this._log.info(docSession, `triggering syncs for ${validSyncs.length} downstream documents due to changes`);
+    await Promise.all(validSyncs.map(async (sync) => {
+      try {
+        await this._triggerSync(docSession, sync);
+      } catch (err) {
+        const { syncId, destDocId } = sync;
+        // The destination queues the run independently of this request, so giving up on the wait
+        // does not give up on the run.
+        if (err.name === "TimeoutError") {
+          this._log.debug(docSession, `timeout waiting to queue run of sync ${syncId} of doc ${destDocId}`);
+          return;
+        }
+        if (err instanceof ApiError) {
+          this._log.warn(docSession,
+            `run of sync ${syncId} of doc ${destDocId} refused with ${err.status}: %s`, err.message);
+          return;
+        }
+        this._log.warn(docSession, `failed to trigger sync ${sync.syncId} of doc ${sync.destDocId}`, err);
+      }
+    }));
+    // Destinations will likely read from this doc after being notified,
+    // keep it open to reduce risk of this document closing and needing to be reopened.
+    this._inactivityTimer.ping();
+  }
+
+  private async _triggerSync(docSession: OptDocSession, sync: Sync): Promise<void> {
+    const { destDocId, syncId } = sync;
+
+    const permitStore = this._server.getPermitStore();
+    const permitKey = await permitStore.setPermit({ docId: destDocId });
+    try {
+      // Use the HomeURL so the request is routed automatically to the correct worker.
+      const api = new UserAPIImpl(this._server.getHomeInternalUrl(), {
+        headers: { Permit: permitKey },
+        // Avoid waiting long for downstream docs - this should be a fairly quick fire-and-forget request.
+        fetch: (input, init) => globalThis.fetch(
+          input, { ...init, signal: AbortSignal.timeout(Deps.SYNC_TRIGGER_TIMEOUT_MS) }),
+      });
+      await api.getDocAPI(destDocId).runSync(syncId);
+    } finally {
+      await permitStore.removePermit(permitKey);
+    }
+  }
+
+  private _hasSyncableTables(docData: DocData): boolean {
+    const tableRecords = docData.getMetaTable("_grist_Tables").getRecords();
+    return tableRecords.some(table => parseTableOptions(table.options)?.allowSyncing === true);
+  }
+
   private async _doShutdownImpl(
     options: { beforeShutdown?: () => Promise<void>, compact?: boolean },
   ): Promise<void> {
@@ -2661,12 +2876,22 @@ export class ActiveDoc extends EventEmitter {
 
       if (this.docClients.clientCount() > 0) {
         this._log.warn(docSession, `Doc being closed with ${this.docClients.clientCount()} clients left`);
-        await this.docClients.broadcastDocMessage(null, "docShutdown", null);
+        await safeCallAndWait("broadcast docShutdown",
+          () => this.docClients.broadcastDocMessage(null, "docShutdown", null));
         this.docClients.interruptAllClients();
         this.docClients.removeAllClients();
       }
 
       this._webhookQueue.shutdown();
+
+      // Trigger any downstream documents waiting to be notified that they need to sync
+      // Theoretically could enter a close -> flush -> reopen -> update formulas -> close -> flush loop.
+      // Partly mitigated in normal operation by extending the idle timeout of this doc when we notify downstream
+      // documents, but still possible in specific cases where a downstream doc always takes a long time to respond.
+      await safeCallAndWait("flushing pending syncs", () => this._syncOps.wait(
+        () => this._log.info(docSession, "waiting for pending syncs"),
+        { expedite: true },
+      ));
 
       // attachmentFileManager needs to shut down before DocStorage, to allow transfers to finish.
       await safeCallAndWait("attachmentFileManager",
@@ -2677,6 +2902,7 @@ export class ActiveDoc extends EventEmitter {
 
       // Clear the MapWithTTL to remove all timers from the event loop.
       this._fetchCache.clear();
+      this._assistanceTracker.clear();
 
       await Promise.all(this._intervals.map(interval =>
         safeCallAndWait("interval.disableAndFinish", () => interval.disableAndFinish())));
@@ -2715,7 +2941,7 @@ export class ActiveDoc extends EventEmitter {
       }
 
       this._syncDocUsageToDatabase(true);
-      await this._logDocMetrics(docSession, "docClose");
+      await safeCallAndWait("_logDocMetrics", () => this._logDocMetrics(docSession, "docClose"));
 
       await safeCallAndWait("storageManager.closeDocument",
         () => this._docManager.storageManager.closeDocument(this.docName));
@@ -3210,6 +3436,8 @@ export class ActiveDoc extends EventEmitter {
         // This looks be the first time this installation of Grist is touching
         // the document. If it has any shares, the home db needs to know.
         // TODO: could offer a UI to control whether shares are activated.
+        // Syncs first: a shares failure reaches the caller and must not skip the syncs half.
+        await this.syncSyncs(docSession);
         await this.syncShares(docSession, { skipIfNoShares: true });
       }
       await this._initializeDocUsage(docSession);
@@ -3400,14 +3628,14 @@ export class ActiveDoc extends EventEmitter {
     const viewSectionRecords = viewSections?.getRecords() ?? [];
     const customWidgetIds: string[] = [];
     for (const r of viewSectionRecords) {
-      const { customView } = safeJsonParse(r.options, {});
+      const { customView } = safeJsonParse(r.options, {}) ?? {};
       if (!customView) { continue; }
 
-      const { pluginId, url } = safeJsonParse(customView, {});
-      if (!url) { continue; }
+      const { pluginId, url } = safeJsonParse(customView, {}) ?? {};
+      if (typeof url !== "string" || !url) { continue; }
 
       const isGristLabsWidget = url.startsWith(commonUrls.gristLabsCustomWidgets);
-      customWidgetIds.push(isGristLabsWidget ? pluginId : "externalId");
+      customWidgetIds.push(isGristLabsWidget ? (typeof pluginId === "string" ? pluginId : "") : "externalId");
     }
     const numCustomWidgets = customWidgetIds.length;
 
@@ -3467,7 +3695,11 @@ export class ActiveDoc extends EventEmitter {
         this._log.warn(docSession, "failed to initialize doc usage", e);
       }
     }
-    await this._logDocMetrics(docSession, "docOpen");
+    try {
+      await this._logDocMetrics(docSession, "docOpen");
+    } catch (e) {
+      this._log.warn(docSession, "failed to log doc metrics", e);
+    }
   }
 
   private _getAuditEventProperties<Action extends AuditEventAction>(): Partial<AuditEventProperties<Action>> {
@@ -3747,7 +3979,7 @@ export class ActiveDoc extends EventEmitter {
       limited: {
         forkIdDigest: fork.forkId,
         forkDocIdDigest: fork.docId,
-        trunkIdDigest: document.trunkId,
+        trunkIdDigest: document.id,
         isTemplate: document.type === "template",
         lastActivity: document.updatedAt,
       },
@@ -3775,7 +4007,7 @@ export class ActiveDoc extends EventEmitter {
     const columns: ColumnMetadata[] = [];
     (columnData.colId as string[]).forEach((id, index) => {
       const hasNoId = !id;
-      const isHidden = hasNoId || id === "manualSort" || id.startsWith("gristHelper_");
+      const isHidden = hasNoId || isHiddenCol(id);
       const fromDifferentTable = columnData.parentId[index] !== tableRef;
       const skip = (isHidden && !includeHidden) || hasNoId || fromDifferentTable;
       if (skip) {

@@ -4,7 +4,7 @@ import { BulkAddRecord, CellValue, TableDataAction, UserAction } from "app/commo
 import { DocStateComparison } from "app/common/DocState";
 import { PredicateFormulaProperties } from "app/common/PredicateFormula";
 import { FetchUrlOptions, UploadResult } from "app/common/uploads";
-import { PermissionData, Proposal, UserAccessData } from "app/common/UserAPI";
+import { PermissionData, Proposal, SyncRunStatus, UserAccessData } from "app/common/UserAPI";
 import { ParseOptions } from "app/plugin/FileParserAPI";
 import { AccessTokenOptions, AccessTokenResult, UIRowId } from "app/plugin/GristAPI";
 
@@ -297,6 +297,37 @@ export interface ShareInfo {
 }
 
 /**
+ * Document-specific options for a sync.
+ */
+export interface SyncOptions {
+  /** Source tableIds that should be synced. */
+  sourceTableIds: string[];
+  /** Set at the start of deletion to mark the sync as invalid and block future operations. */
+  deletePending?: boolean;
+}
+
+/**
+ * Status of a sync and all its owned tables in this Grist document.
+ */
+export interface SyncStatus {
+  /** Source history HEAD as of the last successful sync; null before the first one. */
+  lastSyncSourceHash: string | null;
+  lastSyncedAtMs: number | null;
+  /** How the last run ended. Missing means the sync never ran. */
+  lastSyncStatus?: SyncRunStatus;
+}
+
+/**
+ * Details of a sync in this document.
+ */
+export interface SyncRecord {
+  /** The sync's identity outside this document */
+  syncId: string;
+  options: SyncOptions;
+  status: SyncStatus;
+}
+
+/**
  * Share information from the Grist home database.
  */
 export interface RemoteShareInfo {
@@ -560,14 +591,43 @@ export interface ApplyProposalResult {
   log: PatchLog;
 }
 
+// HTTP envelope for POST /proposals/:proposalId/apply; the direct
+// `ActiveDocAPI.applyProposal` returns the unwrapped `ApplyProposalResult`.
+export interface ApplyProposalResponse {
+  proposalId: number;
+  changes: ApplyProposalResult;
+}
+
 export interface PatchLog {
   changes: PatchItem[];
   applied: boolean;
 }
 
-export interface PatchItem {
+// One entry per engine action the patch applied, or a single "error" entry if
+// it applied none, whether it failed while building its actions or the engine
+// rejected them. A partial failure has no representation here: a patch
+// applies its whole bundle or none of it.
+export type PatchItem = PatchRowsItem | PatchCellsItem | PatchErrorItem;
+
+export interface PatchRowsItem {
+  kind: "add" | "remove";
+  tableId: string;
+  rowCount: number;
+}
+
+// Cells written to existing rows, or to rows added earlier in the same
+// bundle whose references had to wait for their targets to land.
+export interface PatchCellsItem {
+  kind: "update";
+  tableId: string;
+  cellCount: number;
+}
+
+// Why the patch applied nothing: the string form of whatever was thrown,
+// whether one of Patch's own guards refusing or the engine rejecting.
+export interface PatchErrorItem {
+  kind: "error";
   msg: string;
-  fail?: boolean;
 }
 
 export interface GetActionSummariesResult {
